@@ -258,7 +258,20 @@ job-directory/
 3. `downloads/*.log` - Full notebook output
 4. `downloads/mineru-summary.json` - MinerU-specific errors
 
+The Kaggle notebook pins the cu126 PyTorch 2.7 wheels because they still include
+sm_60 kernels for P100 GPUs. MinerU is pinned below version 3, which replaced the
+`mineru -p -o -b` command used by the notebook.
+
 ## Debugging Failed Jobs
+
+`pdf-mineru` automatically displays the complete available Kaggle notebook
+stdout/stderr on a terminal kernel failure or unsuccessful MinerU run (including
+when the kernel itself completes). No verbose flag or manual log download is
+required. The raw session log remains in `downloads/<kernel-slug>.log`, and the
+failure reason and output are recorded in the failed job's `status.json` and
+`events.jsonl`. Failed batch jobs retain these artifacts too. If Kaggle supplies
+no execution output, the failure still reports its original reason and explicitly
+identifies the unavailable log. Failed jobs are not automatically retried on CPU.
 
 ```bash
 # Quick status check

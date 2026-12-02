@@ -21,6 +21,12 @@ test *ARGS: sync
 check: lint typecheck test
   @echo "All checks passed!"
 
+test-commit:
+  @ai-review-ci local-check --scope staged
+
+test-push:
+  @ai-review-ci local-check --scope push
+
 lint:
   uv run ruff check .
 
@@ -220,7 +226,6 @@ cleanup-logs:
   [ -d test_5pages_assets ] && rmdir test_5pages_assets 2>/dev/null || true
   echo "Cleanup complete"
 
-# CLI testing helpers
 cli-status-help: sync
   uv run pdf-status --help
 
@@ -242,7 +247,6 @@ cli-poll-help: sync
 cli-batch-help: sync
   uv run pdf-batch --help
 
-# New CLI commands - simplified single job versions
 kaggle-merge-single job_dir1 job_dir2 output='' dry_run='false': sync
   #!/usr/bin/env bash
   set -euo pipefail

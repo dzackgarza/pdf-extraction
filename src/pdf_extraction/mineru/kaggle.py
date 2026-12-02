@@ -8,10 +8,13 @@ import shutil
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 from zipfile import ZipFile
 
+import requests
 from pypdf import PdfReader, PdfWriter
+from requests import HTTPError
 
 
 def split_pdf(
@@ -45,8 +48,6 @@ def merge_extractions(batch_data: list[dict], output_md_path: Path):
     final_assets_dir = output_md_path.parent / assets_dir_name
     final_assets_dir.mkdir(parents=True, exist_ok=True)
 
-    # Regex to find images like ![](assets/img.png) or ![](images/img.png)
-    # MinerU usually uses "images" or "assets"
     img_regex = re.compile(r"!\[(.*?)\]\((assets|images)/(.*?)\)")
 
     for i, batch in enumerate(batch_data):
@@ -59,7 +60,6 @@ def merge_extractions(batch_data: list[dict], output_md_path: Path):
 
         def replace_img(match):
             alt_text = match.group(1)
-            # group 2 is assets/images
             orig_img_name = match.group(3)
             new_img_name = f"batch_{i + 1}_{orig_img_name}"
 
@@ -80,9 +80,6 @@ def merge_extractions(batch_data: list[dict], output_md_path: Path):
     print(f"Assets consolidated in {final_assets_dir}")
 
 
-import requests
-from requests import HTTPError
-
 if TYPE_CHECKING:
     from kaggle.api.kaggle_api_extended import KaggleApi
 else:
@@ -94,15 +91,10 @@ REMOTE_WORK_DIR = Path("/kaggle/working")
 REMOTE_OUTPUT_DIR = REMOTE_WORK_DIR / "mineru-output"
 REMOTE_SUMMARY_PATH = REMOTE_WORK_DIR / "mineru-summary.json"
 REMOTE_BUNDLE_PATH = REMOTE_WORK_DIR / "mineru-output.zip"
-# The notebook's MinerU environment: the Python of the Kaggle image, the torch
-# wheels and their index, and the MinerU distribution.
-# The cu126 builds of torch 2.7 still carry sm_60 kernels for the P100.
-# MinerU 3 and later replace the `mineru -p -o -b` CLI that the notebook runs.
 NOTEBOOK_PYTHON = "3.13"
 TORCH_REQUIREMENTS = ("torch==2.7.1", "torchvision==0.22.1")
 TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu126"
 MINERU_REQUIREMENT = "mineru[pipeline]>=2.5,<3"
-KERNEL_LOG_TAIL_LINES = 40
 
 
 def utc_timestamp() -> str:
@@ -156,7 +148,8 @@ def record_extraction_history(
 
     display_status = status.upper()
     if failure_reason:
-        display_status += f" ({failure_reason})"
+        brief_reason = failure_reason.splitlines()[0].replace("|", r"\|")
+        display_status += f" ({brief_reason})"
 
     header = "| Timestamp | File Name | Pages | Time | Status |\n| :--- | :--- | :--- | :--- | :--- |\n"
     new_entry = f"| {timestamp} | {file_name} | {page_count} | {time_str} | {display_status} |\n"
@@ -236,12 +229,16 @@ def download_kernel_outputs(
                 log_path.write_text(response.log, encoding="utf-8")
                 downloaded_files.append(str(log_path))
                 wrote_log = True
-            for item in response.files:
+            for item in response.files or ():
+                if item is None:
+                    continue
                 file_name = item.file_name
                 if file_name is None or not compiled_pattern.search(file_name):
                     continue
                 output_path = downloads_dir / file_name
                 output_path.parent.mkdir(parents=True, exist_ok=True)
+                if item.url is None:
+                    raise RuntimeError(f"Missing download URL for {file_name}")
                 response_stream = requests.get(item.url, stream=True, timeout=300)
                 response_stream.raise_for_status()
                 output_path.write_bytes(response_stream.content)
@@ -715,7 +712,7 @@ def authenticate_kaggle() -> KaggleApi:
     api = RuntimeKaggleApi(enable_oauth=oauth_enabled)
     try:
         api.authenticate()
-    except Exception as exc:  # pragma: no cover - boundary with local auth config
+    except Exception as exc:
         raise SystemExit(f"Kaggle auth failed: {exc}") from exc
     finally:
         if username and key:
@@ -798,14 +795,31 @@ def kernel_status_name(response: object) -> str:
     return str(getattr(response, "status")).rsplit(".", 1)[-1].lower()
 
 
-def kernel_log_tail(log_path: Path) -> str:
-    """Return the last lines that the kernel wrote to stdout and stderr.
+def kernel_failure(reason: str, log_path: Path) -> RuntimeError:
+    """Report the actual failure and all available notebook stdout/stderr."""
+    try:
+        raw_log = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return RuntimeError(
+            f"{reason}\nNotebook output unavailable ({log_path}: {exc})"
+        )
 
-    A Kaggle kernel log is a JSON array of ``{"stream_name", "time", "data"}``.
-    """
-    entries = json.loads(log_path.read_text(encoding="utf-8"))
-    text = "".join(entry["data"] for entry in entries)
-    return "\n".join(text.splitlines()[-KERNEL_LOG_TAIL_LINES:])
+    try:
+        entries = json.loads(raw_log)
+    except ValueError:
+        entries = None
+    if isinstance(entries, list) and all(
+        isinstance(entry, dict) and isinstance(entry.get("data"), str)
+        for entry in entries
+    ):
+        output = "".join(entry["data"] for entry in entries)
+    else:
+        output = raw_log
+    if not output.strip():
+        return RuntimeError(
+            f"{reason}\nNotebook output unavailable (empty log: {log_path})"
+        )
+    return RuntimeError(f"{reason}\nFull notebook output ({log_path}):\n{output}")
 
 
 def extract_bundle(bundle_path: Path, target_dir: Path) -> None:
@@ -918,8 +932,10 @@ def monitor_remote_jobs(
     manifests: list[dict[str, object]],
     poll_seconds: float,
     timeout_seconds: int | None,
+    *,
+    on_terminal: Callable[[dict[str, object]], None] | None = None,
 ) -> None:
-    """Monitor multiple kernels in parallel until all are terminal."""
+    """Monitor kernels until all are terminal, optionally finalizing each immediately."""
     started = time.monotonic()
     last_statuses: dict[str, str] = {}
 
@@ -927,21 +943,21 @@ def monitor_remote_jobs(
         all_done = True
         for manifest in manifests:
             kernel_ref = cast(str, manifest["kernel_ref"])
-            # Skip if already terminal
             current_phase = cast(str, manifest.get("phase", ""))
-            if current_phase in {"complete", "failed", "error"}:
+            if current_phase in {"complete", "failed", "error", "cancelled"}:
                 continue
 
-            all_done = False
             response = api.kernels_status(kernel_ref)
             status = kernel_status_name(response)
             failure_message = getattr(response, "failure_message", None)
 
             manifest["kernel_status"] = status
             manifest["terminal_status"] = (
-                status if status in {"complete", "error"} else None
+                status if status in {"complete", "error", "cancelled"} else None
             )
             manifest["kernel_failure_message"] = failure_message
+            if manifest["terminal_status"] is None:
+                all_done = False
 
             persist_state(manifest, manifest["terminal_status"] or "running")
 
@@ -955,6 +971,9 @@ def monitor_remote_jobs(
                 )
                 last_statuses[kernel_ref] = status
                 print(f"  [{kernel_ref}] status: {status}", flush=True)
+
+            if manifest["terminal_status"] and on_terminal is not None:
+                on_terminal(manifest)
 
         if all_done:
             break
@@ -984,9 +1003,19 @@ def finalize_remote_job(
         downloads_dir=str(downloads_dir),
         file_pattern=output_file_pattern,
     )
-    downloaded_files, next_page_token = download_kernel_outputs(
-        api, kernel_ref, downloads_dir, output_file_pattern
+    log_path = downloads_dir / f"{kernel_ref.split('/', 1)[1]}.log"
+    kernel_error = (
+        f"kernel {kernel_ref} ended in status {terminal_kernel_status}"
+        f" ({kernel_failure_message or 'no failure message'})"
     )
+    try:
+        downloaded_files, next_page_token = download_kernel_outputs(
+            api, kernel_ref, downloads_dir, output_file_pattern
+        )
+    except Exception as exc:
+        raise kernel_failure(
+            f"{kernel_error}; output download failed: {exc}", log_path
+        ) from exc
     manifest["downloaded_files"] = downloaded_files
     append_event(
         events_path(manifest),
@@ -999,33 +1028,34 @@ def finalize_remote_job(
     summary_path = downloads_dir / REMOTE_SUMMARY_PATH.name
     bundle_path = downloads_dir / REMOTE_BUNDLE_PATH.name
 
-    if terminal_kernel_status == "error":
-        log_path = downloads_dir / f"{kernel_ref.split('/', 1)[1]}.log"
-        raise RuntimeError(
-            f"kernel {kernel_ref} ended in status error"
-            f" ({kernel_failure_message or 'no failure message'});"
-            f" log tail of {log_path}:\n{kernel_log_tail(log_path)}"
-        )
+    if terminal_kernel_status in {"error", "cancelled"}:
+        raise kernel_failure(kernel_error, log_path)
 
     if not summary_path.is_file():
-        raise RuntimeError(
-            f"expected worker summary was not downloaded: {summary_path}"
+        raise kernel_failure(
+            f"expected worker summary was not downloaded: {summary_path}", log_path
         )
 
-    run_summary = read_json(summary_path)
+    try:
+        run_summary = read_json(summary_path)
+    except (ValueError, OSError, AssertionError) as exc:
+        raise kernel_failure(
+            f"invalid worker summary {summary_path}: {exc}", log_path
+        ) from exc
     manifest["summary_path"] = str(summary_path)
     manifest["run_summary"] = run_summary
 
     if run_summary.get("complete") is not True:
         failure_message = run_summary.get("failure")
         return_code = run_summary.get("returncode")
-        raise RuntimeError(
-            f"notebook did not produce extraction output: {failure_message or f'returncode={return_code}'}"
+        raise kernel_failure(
+            f"notebook did not produce extraction output: {failure_message or f'returncode={return_code}'}",
+            log_path,
         )
 
     if not bundle_path.is_file():
-        raise RuntimeError(
-            f"expected notebook bundle was not downloaded: {bundle_path}"
+        raise kernel_failure(
+            f"expected notebook bundle was not downloaded: {bundle_path}", log_path
         )
 
     manifest["bundle_path"] = str(bundle_path)
@@ -1070,7 +1100,6 @@ def main() -> int:
     owner = resolve_owner(args.owner, api, args.prepare_only)
 
     if page_count <= args.batch_size:
-        # Single-job logic
         manifest = prepare_job(owner, args)
         if args.prepare_only:
             print(f"job_dir={manifest['job_dir']}")
@@ -1123,7 +1152,6 @@ def main() -> int:
         return 0
 
     else:
-        # Parallel Batching logic with queueing
         print(
             f"PDF has {page_count} pages, which exceeds batch size {args.batch_size}. Parallel batching (limit: {args.max_parallel})..."
         )
@@ -1140,7 +1168,6 @@ def main() -> int:
         failures = []
 
         try:
-            # 1. Prepare all manifests
             for i, (batch_pdf, start_pg, end_page) in enumerate(batches):
                 batch_args = argparse.Namespace(**vars(args))
                 batch_args.pdf = batch_pdf
@@ -1157,10 +1184,29 @@ def main() -> int:
                     print(f"Prepared batch {m['batch_num']}: job_dir={m['job_dir']}")
                 return 0
 
-            # 2. Orchestration Loop
+            assert api is not None, "authenticated api is required for remote jobs"
+
+            def finalize_batch(m: dict[str, object]) -> None:
+                print(f"  Finalizing Batch {m['batch_num']}...")
+                try:
+                    finalize_remote_job(api, m, args)
+                    batch_results.append(
+                        {
+                            "markdown_path": m["markdown_path"],
+                            "start_page": m["start_page"],
+                            "end_page": m["end_page"],
+                        }
+                    )
+                except Exception as exc:
+                    failure = str(exc)
+                    persist_state(m, "failed", failure)
+                    append_event(events_path(m), "failed", error=failure)
+                    message = f"Batch {m['batch_num']} (Pages {m['start_page']}-{m['end_page']}) failed: {failure}"
+                    print(message, flush=True)
+                    failures.append(message)
+
             print(f"\nProcessing {len(pending_manifests)} batches...")
             while pending_manifests or active_manifests:
-                # Fill active queue
                 while pending_manifests and len(active_manifests) < args.max_parallel:
                     m = pending_manifests.pop(0)
                     print(
@@ -1169,44 +1215,20 @@ def main() -> int:
                     submit_remote_job(api, m, args)
                     active_manifests.append(m)
 
-                # Poll active jobs
                 monitor_remote_jobs(
-                    api, active_manifests, args.poll_seconds, args.timeout_seconds
+                    api,
+                    active_manifests,
+                    args.poll_seconds,
+                    args.timeout_seconds,
+                    on_terminal=finalize_batch,
                 )
-
-                # Finalize finished jobs
-                still_active = []
-                for m in active_manifests:
-                    if m.get("terminal_status") in {"complete", "error"}:
-                        print(f"  Finalizing Batch {m['batch_num']}...")
-                        try:
-                            finalize_remote_job(api, m, args)
-                            batch_results.append(
-                                {
-                                    "markdown_path": m["markdown_path"],
-                                    "start_page": m["start_page"],
-                                    "end_page": m["end_page"],
-                                }
-                            )
-                        except Exception as exc:
-                            failures.append(
-                                f"Batch {m['batch_num']} (Pages {m['start_page']}-{m['end_page']}) failed: {exc}"
-                            )
-                    else:
-                        still_active.append(m)
-                active_manifests = still_active
-
-                if not active_manifests and pending_manifests:
-                    # This shouldn't happen with monitor_remote_jobs but for safety
-                    time.sleep(args.poll_seconds)
+                active_manifests = []
 
             if failures:
                 raise RuntimeError(
                     "One or more batches failed:\n" + "\n".join(failures)
                 )
 
-            # 3. Merge results
-            # Sort batch results by start_page to ensure correct order
             batch_results.sort(key=lambda x: x["start_page"])
 
             final_md_path = args.pdf.with_suffix(".md")
@@ -1220,7 +1242,6 @@ def main() -> int:
             if not args.save_artifacts:
                 print(f"Cleaning up temporary batch files: {temp_batch_dir}")
                 shutil.rmtree(temp_batch_dir)
-                # Manifest job_dirs are already cleaned up by finalize_remote_job if save_artifacts is False
 
             print(
                 f"\nSuccessfully processed {page_count} pages in {len(batches)} batches."

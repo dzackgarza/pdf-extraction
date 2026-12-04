@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -95,6 +96,98 @@ NOTEBOOK_PYTHON = "3.13"
 TORCH_REQUIREMENTS = ("torch==2.7.1", "torchvision==0.22.1")
 TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu126"
 MINERU_REQUIREMENT = "mineru[pipeline]>=2.5,<3"
+
+GPU_ONLY = "Kaggle extraction is GPU-only; fix the GPU failure before retrying. For CPU extraction, explicitly run local MinerU with -d cpu."
+CUDA_CHECK = """import sys
+import torch
+requested = torch.device(sys.argv[1])
+if requested.type != 'cuda' or not torch.cuda.is_available():
+    raise RuntimeError('Kaggle extraction requires a working CUDA GPU; fix GPU allocation before retrying')
+# Force initialization on the same CUDA device that MinerU will use.
+torch.empty(1, device=requested)
+print('CUDA device:', torch.cuda.get_device_name(requested), flush=True)
+"""
+GPU_PREFLIGHT = (
+    "subprocess.run([venv_python, '-c', "
+    + repr(CUDA_CHECK)
+    + ", command[command.index('-d') + 1]], check=True, env=env)"
+)
+
+
+def is_cuda_device(device: str) -> bool:
+    return re.fullmatch(r"cuda(?::[0-9]+)?", device) is not None
+
+
+def validate_gpu_accelerator(accelerator: str) -> None:
+    if not re.fullmatch(
+        r"(?:nvidia[a-z0-9]+|gpu|[ptvahl][0-9]+(?:x[0-9]+)?)",
+        accelerator,
+        re.IGNORECASE,
+    ):
+        raise ValueError(GPU_ONLY)
+
+
+def validate_prepared_gpu_kernel(job_dir: Path) -> Path:
+    """Validate the actual generated notebook and metadata before a prepared push.
+
+    Older notebooks did not enforce CUDA availability in the MinerU environment;
+    they must be regenerated, not silently submitted or rewritten.
+    """
+    kernel_dir = job_dir / "kernel" if (job_dir / "kernel").is_dir() else job_dir
+    try:
+        metadata = json.loads((kernel_dir / "kernel-metadata.json").read_text())
+        if (
+            metadata.get("enable_gpu") is not True
+            or metadata.get("enable_tpu", False) is not False
+        ):
+            raise ValueError("kernel metadata does not request a GPU")
+        if "machine_shape" in metadata:
+            validate_gpu_accelerator(metadata["machine_shape"])
+        if (
+            metadata.get("code_file") != NOTEBOOK_FILENAME
+            or metadata.get("kernel_type") != "notebook"
+        ):
+            raise ValueError("not a generated MinerU notebook")
+        notebook = json.loads((kernel_dir / NOTEBOOK_FILENAME).read_text())
+        for cell in notebook["cells"]:
+            if cell["cell_type"] != "code":
+                continue
+            source = cell["source"]
+            if isinstance(source, list):
+                source = "".join(source)
+            if GPU_PREFLIGHT not in source.splitlines():
+                continue
+            for stmt in ast.parse(source).body:
+                if not isinstance(stmt, ast.Assign) or not isinstance(
+                    stmt.value, ast.List
+                ):
+                    continue
+                if not any(
+                    isinstance(t, ast.Name) and t.id == "command" for t in stmt.targets
+                ):
+                    continue
+                for i, elt in enumerate(stmt.value.elts[:-1]):
+                    if isinstance(elt, ast.Constant) and elt.value == "-d":
+                        device = stmt.value.elts[i + 1]
+                        if (
+                            isinstance(device, ast.Constant)
+                            and isinstance(device.value, str)
+                            and is_cuda_device(device.value)
+                        ):
+                            return kernel_dir
+                        raise ValueError("notebook device is not CUDA")
+        raise ValueError("notebook lacks the required CUDA preflight")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        SyntaxError,
+    ) as exc:
+        raise ValueError(
+            f"{GPU_ONLY} Regenerate the prepared bundle with pdf-mineru --prepare-only: {exc}"
+        ) from exc
 
 
 def utc_timestamp() -> str:
@@ -392,6 +485,7 @@ def build_notebook(pdf_name: str, args: argparse.Namespace) -> dict[str, object]
             "print('effective MINERU_VIRTUAL_VRAM_SIZE', env.get('MINERU_VIRTUAL_VRAM_SIZE'), flush=True)",
             "# Use venv with compatible PyTorch",
             "venv_python = '/kaggle/working/venv/bin/python'",
+            GPU_PREFLIGHT,
             "print(json.dumps({'event': 'mineru_start', 'pdf': str(input_pdf), 'command': command}, sort_keys=True), flush=True)",
             "result = subprocess.run([venv_python, '-m', 'mineru'] + command[1:], check=False, env=env)",
             "output_files = collect_relative_files(OUTPUT_DIR)",
@@ -474,7 +568,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--device",
-        help="MinerU device selector for the Kaggle notebook. Defaults to cuda when GPU is enabled, else cpu.",
+        default="cuda",
+        help="CUDA device (cuda or cuda:N); CPU extraction is a separate local command.",
     )
     parser.add_argument(
         "--model-source", default="huggingface", help="MinerU model source."
@@ -511,11 +606,12 @@ def parse_args() -> argparse.Namespace:
         "--enable-gpu",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Request a GPU-backed Kaggle notebook.",
+        help="GPU is required; --no-enable-gpu is rejected.",
     )
     parser.add_argument(
         "--accelerator",
-        help="Optional Kaggle accelerator name passed to kernels_push. Defaults to P100 when GPU is enabled.",
+        default="P100",
+        help="Kaggle GPU accelerator name passed to kernels_push (default: P100).",
     )
     parser.add_argument(
         "--cleanup-remote",
@@ -545,7 +641,14 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Maximum number of parallel Kaggle GPU sessions.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.enable_gpu or not is_cuda_device(args.device):
+        parser.error(GPU_ONLY)
+    try:
+        validate_gpu_accelerator(args.accelerator)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 def manifest_path(manifest: dict[str, object]) -> Path:
@@ -654,6 +757,7 @@ def prepare_job(
         "kernel_type": "notebook",
         "is_private": True,
         "enable_gpu": args.enable_gpu,
+        "machine_shape": args.accelerator,
         "enable_internet": True,
         "dataset_sources": [dataset_ref],
         "competition_sources": [],
@@ -797,6 +901,7 @@ def kernel_status_name(response: object) -> str:
 
 def kernel_failure(reason: str, log_path: Path) -> RuntimeError:
     """Report the actual failure and all available notebook stdout/stderr."""
+    reason = f"{reason}\n{GPU_ONLY}"
     try:
         raw_log = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -863,6 +968,8 @@ def submit_remote_job(
     owner = dataset_ref.split("/", 1)[0]
     input_dataset_dir = cast(str, manifest["input_dataset_dir"])
     kernel_dir = cast(str, manifest["kernel_dir"])
+    validate_prepared_gpu_kernel(Path(kernel_dir))
+    validate_gpu_accelerator(args.accelerator)
 
     persist_state(manifest, "creating_dataset")
     append_event(
@@ -924,7 +1031,7 @@ def submit_remote_job(
         kernel_error=kernel_error,
     )
     if isinstance(kernel_error, str) and kernel_error:
-        raise SystemExit(f"kernel push failed: {kernel_error}")
+        raise SystemExit(f"kernel push failed: {kernel_error}\n{GPU_ONLY}")
 
 
 def monitor_remote_jobs(
@@ -1088,10 +1195,6 @@ def main() -> int:
     start_time = time.monotonic()
     args = parse_args()
     args.pdf = args.pdf.expanduser().resolve()
-    if args.device is None:
-        args.device = "cuda" if args.enable_gpu else "cpu"
-    if args.accelerator is None and args.enable_gpu:
-        args.accelerator = "P100"
     if not args.pdf.is_file():
         raise SystemExit(f"input pdf does not exist: {args.pdf}")
 
@@ -1206,7 +1309,7 @@ def main() -> int:
                     failures.append(message)
 
             print(f"\nProcessing {len(pending_manifests)} batches...")
-            while pending_manifests or active_manifests:
+            while (pending_manifests or active_manifests) and not failures:
                 while pending_manifests and len(active_manifests) < args.max_parallel:
                     m = pending_manifests.pop(0)
                     print(

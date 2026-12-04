@@ -13,7 +13,7 @@ This document provides operational context for agents working in this repository
 
 - **Weekly GPU quota:** 30 hours (P100/T4)
 - **Automatic cleanup:** Remote kernels and datasets deleted after successful download
-- **Fallback:** TBD when quota exhausted
+- **Fallback:** None. Diagnose GPU failures and fix them before retrying. CPU extraction is an explicitly chosen local command, never a Kaggle fallback.
 
 ### Mistral OCR (Probe/Comparison Only)
 

@@ -109,7 +109,7 @@ export KAGGLE_KEY=your-api-key
 
 ### 1. Local MinerU Extraction (Direct)
 
-For users with local GPU:
+For users with local GPU, or an explicitly selected local CPU extraction:
 
 ```bash
 # Create a new project with MinerU
@@ -122,6 +122,9 @@ uv run mineru -p /path/to/document.pdf -o output_dir -b pipeline -f true -t fals
 
 # With table parsing enabled
 uv run mineru -p /path/to/document.pdf -o output_dir -b pipeline -f true -t true
+
+# Explicit CPU extraction, independent of Kaggle
+uv run mineru -p /path/to/document.pdf -o output_dir -b pipeline -d cpu -f true -t false
 ```
 
 **Key MinerU options:**
@@ -155,7 +158,6 @@ uv run pdf-mineru --pdf /path/to/document.pdf
 
 ```bash
 pdf-mineru --pdf /path/to/document.pdf \
-  --enable-gpu false \
   --table \
   --no-formula \
   --batch-size 100 \
@@ -165,7 +167,7 @@ pdf-mineru --pdf /path/to/document.pdf \
 
 | Option             | Default    | Description                       |
 | ------------------ | ---------- | --------------------------------- |
-| `--enable-gpu`     | `true`     | Request GPU (P100) on Kaggle      |
+| `--enable-gpu`     | `true`     | Required; `--no-enable-gpu` is rejected |
 | `--table`          | `false`    | Enable table parsing              |
 | `--formula`        | `true`     | Enable formula parsing            |
 | `--batch-size`     | `200`      | Pages per batch                   |
@@ -173,7 +175,8 @@ pdf-mineru --pdf /path/to/document.pdf \
 | `--save-artifacts` | `false`    | Keep local job directories        |
 | `--backend`        | `pipeline` | MinerU backend                    |
 | `--method`         | `auto`     | Parse method (`auto`/`txt`/`ocr`) |
-| `--device`         | `cuda`     | Device for MinerU                 |
+| `--device`         | `cuda`     | CUDA only (`cuda` or `cuda:N`)    |
+| `--accelerator`    | `P100`     | Kaggle GPU machine shape          |
 
 ### 3. Prepare-Only Mode (Manual Control)
 
@@ -190,7 +193,10 @@ This creates a job directory with:
 - `manifest.json` - Job configuration
 - `status.json` - Current state
 
-Use this to inspect or modify the bundle before submission.
+Use this to inspect the bundle before submission. Prepared submissions (including
+batch submission) require GPU metadata, a CUDA device and the generated CUDA
+preflight. Regenerate legacy bundles lacking that preflight rather than submitting
+them. The preflight checks CUDA in the same Python environment used by MinerU.
 
 ### 4. Manual Step-by-Step Workflow
 
@@ -269,9 +275,13 @@ stdout/stderr on a terminal kernel failure or unsuccessful MinerU run (including
 when the kernel itself completes). No verbose flag or manual log download is
 required. The raw session log remains in `downloads/<kernel-slug>.log`, and the
 failure reason and output are recorded in the failed job's `status.json` and
-`events.jsonl`. Failed batch jobs retain these artifacts too. If Kaggle supplies
+`events.jsonl`. Failed batch jobs retain these artifacts too. Already submitted batches are
+collected, but no pending batch is submitted after a failure. If Kaggle supplies
 no execution output, the failure still reports its original reason and explicitly
-identifies the unavailable log. Failed jobs are not automatically retried on CPU.
+identifies the unavailable log. Failed jobs exit nonzero; investigate and fix
+the GPU failure before explicitly retrying. Neither `pdf-mineru` nor the
+prepared submission commands accept CPU execution. For CPU extraction, run the
+separate local MinerU command above; no Kaggle job falls back to CPU.
 
 ```bash
 # Quick status check

@@ -233,3 +233,30 @@ def test_prepared_gpu_allocation_refusal_fails_without_retry(
     assert "GPU-only" in combined
     assert marker.read_text().splitlines() == ["push"]
     assert json.loads((job / "status.json").read_text())["phase"] == "failed"
+
+
+def test_manual_batch_stops_on_first_gpu_provider_refusal(tmp_path: Path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    jobs = [prepare_job(first), prepare_job(second)]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "pushes"
+    cli = bin_dir / "kaggle"
+    cli.write_text(
+        f"#!/bin/sh\necho push >> {marker}\necho 'Kernel push error: GPU quota exhausted'\necho 'GPU provider diagnostic' >&2\nexit 0\n"
+    )
+    cli.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    result = run_cli(
+        "batch", "submit", "all", *(str(job) for job in jobs), cwd=tmp_path, env=env
+    )
+    assert result.returncode != 0
+    assert "GPU quota exhausted" in result.stdout + result.stderr
+    assert "GPU provider diagnostic" in result.stdout + result.stderr
+    assert marker.read_text().splitlines() == ["push"]
+    assert json.loads((jobs[0] / "status.json").read_text())["phase"] == "failed"
+    assert json.loads((jobs[1] / "status.json").read_text())["phase"] == "prepared"

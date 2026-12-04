@@ -1289,6 +1289,14 @@ def main() -> int:
 
             assert api is not None, "authenticated api is required for remote jobs"
 
+            def record_batch_failure(m: dict[str, object], exc: BaseException) -> None:
+                failure = str(exc)
+                persist_state(m, "failed", failure)
+                append_event(events_path(m), "failed", error=failure)
+                message = f"Batch {m['batch_num']} (Pages {m['start_page']}-{m['end_page']}) failed: {failure}"
+                print(message, flush=True)
+                failures.append(message)
+
             def finalize_batch(m: dict[str, object]) -> None:
                 print(f"  Finalizing Batch {m['batch_num']}...")
                 try:
@@ -1301,12 +1309,7 @@ def main() -> int:
                         }
                     )
                 except Exception as exc:
-                    failure = str(exc)
-                    persist_state(m, "failed", failure)
-                    append_event(events_path(m), "failed", error=failure)
-                    message = f"Batch {m['batch_num']} (Pages {m['start_page']}-{m['end_page']}) failed: {failure}"
-                    print(message, flush=True)
-                    failures.append(message)
+                    record_batch_failure(m, exc)
 
             print(f"\nProcessing {len(pending_manifests)} batches...")
             while (pending_manifests or active_manifests) and not failures:
@@ -1315,7 +1318,11 @@ def main() -> int:
                     print(
                         f"\nSubmitting Batch {m['batch_num']}/{len(batches)} (Pages {m['start_page']}-{m['end_page']})..."
                     )
-                    submit_remote_job(api, m, args)
+                    try:
+                        submit_remote_job(api, m, args)
+                    except (SystemExit, Exception) as exc:
+                        record_batch_failure(m, exc)
+                        break
                     active_manifests.append(m)
 
                 monitor_remote_jobs(

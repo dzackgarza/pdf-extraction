@@ -267,8 +267,12 @@ def test_main_replays_captured_mineru_failure(
     assert len((tmp_path / "EXTRACTIONS.md").read_text().splitlines()) == 3
 
 
+@pytest.mark.parametrize("submission_refused", [False, True])
 def test_batch_failures_are_persisted_and_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    submission_refused: bool,
 ) -> None:
     log = json.dumps(
         [
@@ -285,6 +289,8 @@ def test_batch_failures_are_persisted_and_reported(
     class ParallelFailureApi(FailedKernelApi):
         def kernels_push(self, **kwargs: object) -> SimpleNamespace:
             pushes.append(kwargs)
+            if submission_refused and len(pushes) == 2:
+                return SimpleNamespace(error="GPU quota exhausted")
             return super().kernels_push(**kwargs)
 
         def kernels_status(self, kernel_ref: str) -> SimpleNamespace:
@@ -330,7 +336,12 @@ def test_batch_failures_are_persisted_and_reported(
         event = json.loads((path.parent / "events.jsonl").read_text().splitlines()[-1])
         if "-batch-1-" in path.parent.name or "-batch-2-" in path.parent.name:
             assert state["phase"] == "failed"
-            assert "CUDA driver initialization error" in state["failure"]
+            diagnostic = (
+                "GPU quota exhausted"
+                if submission_refused and "-batch-2-" in path.parent.name
+                else "CUDA driver initialization error"
+            )
+            assert diagnostic in state["failure"]
             assert event["event"] == "failed" and event["error"] == state["failure"]
         else:
             assert state["phase"] == "prepared"

@@ -6,12 +6,14 @@ Provides commands for submitting, status checking, and downloading multiple jobs
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 from cyclopts import App
 
 from ..kaggle_client import KaggleAPIError, KaggleClient, KernelNotFoundError
+from .submit import submit_kernel
 from ..models import (
     JobManifest,
     JobState,
@@ -57,7 +59,9 @@ def load_status(job_dir: Path) -> JobStatus:
             manifest_data.get("start_page", 1),
             manifest_data.get("end_page", 1),
         ),
-        kernel_name=manifest_data.get("kernel_name", "unknown"),
+        kernel_name=manifest_data.get(
+            "kernel_name", manifest_data.get("kernel_ref", "unknown")
+        ),
     )
 
     local_state = JobState.PREPARED
@@ -91,7 +95,7 @@ def load_status(job_dir: Path) -> JobStatus:
     )
 
     remote = None
-    if kernel_ref:
+    if kernel_ref and local_state != JobState.PREPARED:
         if status_file.exists():
             with open(status_file) as f:
                 data = json.load(f)
@@ -169,14 +173,12 @@ def submit_all(
             fail_count += 1
             continue
 
-        # Check if already submitted
         if status.local.state != JobState.PREPARED:
             print(
                 f"[{i + 1}/{len(job_dirs)}] Skip: {job_dir.name} (state: {status.local.state.value})"
             )
             continue
 
-        # Get kernel name
         kernel_name = status.manifest.kernel_name
         if kernel_prefix and kernel_name != "unknown":
             kernel_name = f"{kernel_prefix}{kernel_name}"
@@ -185,40 +187,14 @@ def submit_all(
         print(f"  Kernel: {kernel_name}")
 
         try:
-            # Submit kernel
-            import subprocess
+            kernel_ref = submit_kernel(job_dir, kernel_name)
 
-            cmd = ["kaggle", "kernels", "start", kernel_name, "-p", str(job_dir)]
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-
-            if result.returncode != 0:
-                raise KaggleAPIError(
-                    f"Kernel submission failed: {result.stderr.strip()}", command=cmd
-                )
-
-            # Parse kernel ref from output
-            output = result.stdout.strip()
-            if "https://www.kaggle.com/kernels/code/" in output:
-                kernel_ref = output.split("https://www.kaggle.com/kernels/code/")[
-                    -1
-                ].strip()
-            else:
-                kernel_ref = kernel_name
-
-            # Create remote state
             remote = RemoteJobState(
                 kernel_ref=kernel_ref,
                 status=KernelStatus.QUEUED,
                 started_at=datetime.now(UTC),
             )
 
-            # Transition state
             new_local = status.local.transition_to(JobState.SUBMITTED)
             new_status = status.with_remote(remote).with_local(new_local)
             save_status(new_status)
@@ -249,8 +225,11 @@ def submit_all(
             new_status = status.with_local(new_local)
             save_status(new_status)
             fail_count += 1
+            break
 
     print(f"\nBatch submit complete: {success_count} succeeded, {fail_count} failed")
+    if fail_count:
+        sys.exit(1)
 
 
 @status_group.command(name="all")
@@ -288,7 +267,6 @@ def status_all(
             )
             continue
 
-        # Query remote
         kernel_ref = status.remote.kernel_ref if status.remote else None
         if not kernel_ref:
             status_file = job_dir / "status.json"
@@ -321,7 +299,6 @@ def status_all(
     if json_output:
         print(json.dumps(results, indent=2))
     else:
-        # Table format
         print(
             f"{'Job':<50} {'Pages':<15} {'Remote':<12} {'Local':<20} {'Downloaded':<10}"
         )
@@ -371,21 +348,18 @@ def download_all(
             fail_count += 1
             continue
 
-        # Check if already downloaded
         downloads_dir = job_dir / "downloads"
         if downloads_dir.exists() and any(downloads_dir.iterdir()) and not force:
             print(
                 f"[{i + 1}/{len(job_dirs)}] Skip: {job_dir.name} (already downloaded)"
             )
             skip_count += 1
-            # Still update state
             if not status.local.downloaded:
                 new_local = status.local.mark_downloaded()
                 new_status = status.with_local(new_local)
                 save_status(new_status)
             continue
 
-        # Get kernel ref
         kernel_ref = status.remote.kernel_ref if status.remote else None
         if not kernel_ref:
             status_file = job_dir / "status.json"
@@ -399,7 +373,6 @@ def download_all(
             fail_count += 1
             continue
 
-        # Query remote
         try:
             remote = client.get_kernel_status(kernel_ref)
         except (KernelNotFoundError, KaggleAPIError) as e:
@@ -407,7 +380,6 @@ def download_all(
             fail_count += 1
             continue
 
-        # Check if complete
         if remote.status != KernelStatus.COMPLETE:
             print(
                 f"[{i + 1}/{len(job_dirs)}] Skip: {job_dir.name} (status: {remote.status.value})"
@@ -421,7 +393,6 @@ def download_all(
             files = client.download_output(kernel_ref, downloads_dir)
             print(f"  Downloaded {len(files)} files")
 
-            # Update state
             new_local = status.local.transition_to(
                 JobState.DOWNLOADED
             ).mark_downloaded()

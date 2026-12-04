@@ -318,11 +318,6 @@ kaggle-batch-status json='false' job_dir1='' job_dir2='' job_dir3='' job_dir4=''
   "${cmd[@]}"
 
 [private]
-kaggle-extract-pdf-cpu pdf owner='' method='auto' lang='en' backend='pipeline' device='cpu' model_source='huggingface' poll='30' timeout='' accelerator='' cleanup_remote='1' save_artifacts='0' batch_size='200': sync
-  just kaggle-extract-pdf "{{pdf}}" "{{owner}}" "{{method}}" "{{lang}}" "{{backend}}" "{{device}}" "{{model_source}}" "{{poll}}" "{{timeout}}" "{{accelerator}}" 0 1 0 "{{cleanup_remote}}" "{{save_artifacts}}" "" "{{batch_size}}"
-
-
-[private]
 mistral-ocr-pdf pdf pages='' table_format='' output_dir='':
   #!/usr/bin/env bash
   set -euxo pipefail

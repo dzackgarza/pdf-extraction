@@ -210,7 +210,14 @@ def test_main_replays_captured_mineru_failure(
         raise_for_status=lambda: None,
     )
     monkeypatch.setattr(kaggle.requests, "get", lambda *args, **kwargs: response)
-    api = FailedKernelApi(
+    pushes: list[dict[str, object]] = []
+
+    class CapturedFailureApi(FailedKernelApi):
+        def kernels_push(self, **kwargs: object) -> SimpleNamespace:
+            pushes.append(kwargs)
+            return super().kernels_push(**kwargs)
+
+    api = CapturedFailureApi(
         raw,
         status="complete",
         files=[
@@ -240,6 +247,11 @@ def test_main_replays_captured_mineru_failure(
     with pytest.raises(RuntimeError, match="MinerU exited with code 1") as exc:
         kaggle.main()
     reason = str(exc.value)
+    assert "GPU-only" in reason
+    assert len(pushes) == 1, "failed GPU job must not be retried"
+    assert pushes[0]["acc"] == "P100"
+    metadata = json.loads((job_dir / "kernel" / "kernel-metadata.json").read_text())
+    assert metadata["enable_gpu"] is True
     assert reason.endswith(transcript), (
         "the captured notebook transcript was not surfaced in full"
     )
@@ -255,8 +267,12 @@ def test_main_replays_captured_mineru_failure(
     assert len((tmp_path / "EXTRACTIONS.md").read_text().splitlines()) == 3
 
 
+@pytest.mark.parametrize("submission_refused", [False, True])
 def test_batch_failures_are_persisted_and_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    submission_refused: bool,
 ) -> None:
     log = json.dumps(
         [
@@ -268,7 +284,15 @@ def test_batch_failures_are_persisted_and_reported(
         ]
     )
 
+    pushes: list[dict[str, object]] = []
+
     class ParallelFailureApi(FailedKernelApi):
+        def kernels_push(self, **kwargs: object) -> SimpleNamespace:
+            pushes.append(kwargs)
+            if submission_refused and len(pushes) == 2:
+                return SimpleNamespace(error="GPU quota exhausted")
+            return super().kernels_push(**kwargs)
+
         def kernels_status(self, kernel_ref: str) -> SimpleNamespace:
             if "-job-2-" in kernel_ref:
                 first = next(
@@ -303,11 +327,22 @@ def test_batch_failures_are_persisted_and_reported(
     with pytest.raises(RuntimeError, match="One or more batches failed"):
         kaggle.main()
     states = list((tmp_path / "outputs" / "kaggle-jobs").glob("*/status.json"))
-    assert len(states) > 1
+    assert len(states) == 5
+    assert len(pushes) == 2, "do not spend GPU quota on pending batches after a failure"
+    assert all(push["acc"] == "P100" for push in pushes)
     assert "CUDA driver initialization error" in capsys.readouterr().out
     for path in states:
         state = json.loads(path.read_text())
-        assert state["phase"] == "failed"
-        assert "CUDA driver initialization error" in state["failure"]
         event = json.loads((path.parent / "events.jsonl").read_text().splitlines()[-1])
-        assert event["event"] == "failed" and event["error"] == state["failure"]
+        if "-batch-1-" in path.parent.name or "-batch-2-" in path.parent.name:
+            assert state["phase"] == "failed"
+            diagnostic = (
+                "GPU quota exhausted"
+                if submission_refused and "-batch-2-" in path.parent.name
+                else "CUDA driver initialization error"
+            )
+            assert diagnostic in state["failure"]
+            assert event["event"] == "failed" and event["error"] == state["failure"]
+        else:
+            assert state["phase"] == "prepared"
+            assert event["event"] == "prepared"

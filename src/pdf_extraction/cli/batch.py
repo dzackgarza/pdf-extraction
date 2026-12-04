@@ -225,6 +225,7 @@ def submit_all(
             new_status = status.with_local(new_local)
             save_status(new_status)
             fail_count += 1
+            break
 
     print(f"\nBatch submit complete: {success_count} succeeded, {fail_count} failed")
     if fail_count:
